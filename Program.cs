@@ -1,160 +1,3 @@
-using System.Net.WebSockets;
-using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
-
-internal static class Program
-{
-    private static string _token = "", _channelId = "", _command = "!hablar", _codCommand = "!cod", _inbox = "", _log = "";
-    private static int _maxLength = 120, _codMaxLength = 120;
-    private static long? _sequence;
-    private static readonly CancellationTokenSource Stop = new();
-
-    private static async Task<int> Main(string[] args)
-    {
-        try
-        {
-            var opts = ParseArgs(args);
-            var config = ReadIni(opts["config"]);
-            _token = Get(config, "Token");
-            _channelId = Get(config, "ChannelID");
-            _command = Get(config, "Command", "!hablar");
-            if (string.IsNullOrWhiteSpace(_command) || _command.Any(char.IsWhiteSpace))
-                _command = "!hablar";
-
-            _codCommand = Get(config, "CodCommand", "!cod");
-            if (string.IsNullOrWhiteSpace(_codCommand) || _codCommand.Any(char.IsWhiteSpace) ||
-                string.Equals(_codCommand, _command, StringComparison.OrdinalIgnoreCase))
-                _codCommand = "!cod";
-
-            int.TryParse(Get(config, "MaxLength", "120"), out _maxLength);
-            _maxLength = Math.Clamp(_maxLength <= 0 ? 120 : _maxLength, 1, 500);
-            int.TryParse(Get(config, "CodMaxLength", "120"), out _codMaxLength);
-            _codMaxLength = Math.Clamp(_codMaxLength <= 0 ? 120 : _codMaxLength, 1, 500);
-            _inbox = Path.GetFullPath(opts["inbox"]);
-            _log = Path.GetFullPath(opts["log"]);
-            Directory.CreateDirectory(Path.GetDirectoryName(_inbox)!);
-            Directory.CreateDirectory(Path.GetDirectoryName(_log)!);
-
-            if (string.IsNullOrWhiteSpace(_token) || !ulong.TryParse(_channelId, out _))
-                throw new InvalidOperationException("Falta el token o la ID del canal no es valida.");
-
-            Log("GTA Control iniciado. Conectando con Discord Gateway...");
-            await RunReconnectLoop();
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Log("ERROR: " + ex);
-            return 1;
-        }
-    }
-
-    private static Dictionary<string, string> ParseArgs(string[] a)
-    {
-        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < a.Length - 1; i++)
-            if (a[i].StartsWith("--")) d[a[i][2..]] = a[++i];
-
-        foreach (var k in new[] { "config", "inbox", "log" })
-            if (!d.ContainsKey(k)) throw new ArgumentException("Falta argumento --" + k);
-        return d;
-    }
-
-    private static Dictionary<string, string> ReadIni(string path)
-    {
-        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        bool inBot = false;
-        foreach (var raw in File.ReadAllLines(path))
-        {
-            var s = raw.Trim();
-            if (s.StartsWith("[") && s.EndsWith("]"))
-            {
-                inBot = s.Equals("[Bot]", StringComparison.OrdinalIgnoreCase);
-                continue;
-            }
-            if (!inBot || s.Length == 0 || s.StartsWith(";") || s.StartsWith("#")) continue;
-            int p = s.IndexOf('=');
-            if (p > 0) d[s[..p].Trim()] = s[(p + 1)..].Trim();
-        }
-        return d;
-    }
-
-    private static string Get(Dictionary<string, string> d, string k, string fallback = "")
-        => d.TryGetValue(k, out var v) ? v : fallback;
-
-    private static async Task RunReconnectLoop()
-    {
-        while (!Stop.IsCancellationRequested)
-        {
-            try { await ConnectOnce(); }
-            catch (Exception ex) { Log("Conexion interrumpida: " + ex.Message); }
-            if (!Stop.IsCancellationRequested)
-            {
-                Log("Reintentando conexion en 5 segundos...");
-                await Task.Delay(5000);
-            }
-        }
-    }
-
-    private static async Task ConnectOnce()
-    {
-        using var ws = new ClientWebSocket();
-        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-        await ws.ConnectAsync(new Uri("wss://gateway.discord.gg/?v=10&encoding=json"), Stop.Token);
-        Log("Socket conectado; esperando HELLO...");
-
-        using var heartbeatCts = new CancellationTokenSource();
-        Task? heartbeat = null;
-        var buffer = new byte[64 * 1024];
-
-        try
-        {
-            while (ws.State == WebSocketState.Open && !Stop.IsCancellationRequested)
-            {
-                using var ms = new MemoryStream();
-                WebSocketReceiveResult result;
-                do
-                {
-                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), Stop.Token);
-                    if (result.MessageType == WebSocketMessageType.Close) return;
-                    ms.Write(buffer, 0, result.Count);
-                } while (!result.EndOfMessage);
-
-                using var doc = JsonDocument.Parse(ms.ToArray());
-                var root = doc.RootElement;
-                int op = root.GetProperty("op").GetInt32();
-
-                if (root.TryGetProperty("s", out var seq) && seq.ValueKind == JsonValueKind.Number)
-                    _sequence = seq.GetInt64();
-
-                if (op == 10)
-                {
-                    int interval = root.GetProperty("d").GetProperty("heartbeat_interval").GetInt32();
-                    await SendIdentify(ws);
-                    heartbeat = Heartbeat(ws, interval, heartbeatCts.Token);
-                }
-                else if (op == 1) await SendHeartbeat(ws);
-                else if (op == 7 || op == 9)
-                {
-                    Log("Discord solicito reconexion/invalid session.");
-                    return;
-                }
-                else if (op == 0)
-                {
-                    string evt = root.GetProperty("t").GetString() ?? "";
-                    if (evt == "READY") Log("CONECTADO como GTA Control. Escuchando canal " + _channelId);
-                    if (evt == "MESSAGE_CREATE") ProcessMessage(root.GetProperty("d"));
-                }
-            }
-        }
-        finally
-        {
-            heartbeatCts.Cancel();
-            if (heartbeat != null)
-            {
-                try { await heartbeat; }
-                catch (OperationCanceledException) { }
                 catch { }
             }
         }
@@ -206,15 +49,15 @@ internal static class Program
         if (content.Length == 0) return;
 
         // Comando directo configurable: acepta texto libre y no abre el chat del juego.
-        var directMatch = Regex.Match(content, "^" + Regex.Escape(_codCommand) + @"\s+(.+)$",
+        var directMatch = Regex.Match(content,
+            "^" + Regex.Escape(_codCommand) + @"\s+(.+)$",
             RegexOptions.IgnoreCase | RegexOptions.Singleline);
         if (directMatch.Success)
         {
-            string directText = Regex.Replace(directMatch.Groups[1].Value, @"[\r\n\t]+", " ");
-            directText = Regex.Replace(directText, @"\s{2,}", " ").Trim();
-            directText = new string(directText.Where(ch => !char.IsControl(ch)).ToArray());
+            string directText = CleanMessageText(directMatch.Groups[1].Value);
+            if (directText.Length == 0) return;
             if (directText.Length > _codMaxLength)
-                directText = directText[.._codMaxLength].Trim();
+                directText = directText[.._codMaxLength].TrimEnd();
             if (directText.Length == 0) return;
 
             WriteInboxCommand(_codCommand + " " + directText,
@@ -222,18 +65,26 @@ internal static class Program
             return;
         }
 
-        // Comando de chat configurable, normalmente !hablar.
-        var m = Regex.Match(content, "^" + Regex.Escape(_command) + @"\s+(.+)$",
+        // Comando de chat configurable: conserva el comportamiento de !hablar.
+        var chatMatch = Regex.Match(content,
+            "^" + Regex.Escape(_command) + @"\s+(.+)$",
             RegexOptions.IgnoreCase | RegexOptions.Singleline);
-        if (!m.Success) return;
+        if (!chatMatch.Success) return;
 
-        string text = Regex.Replace(m.Groups[1].Value, @"[\r\n\t]+", " ");
-        text = Regex.Replace(text, @"\s{2,}", " ").Trim();
-        text = new string(text.Where(ch => !char.IsControl(ch)).ToArray());
-        if (text.Length > _maxLength) text = text[.._maxLength].Trim();
+        string text = CleanMessageText(chatMatch.Groups[1].Value);
+        if (text.Length == 0) return;
+        if (text.Length > _maxLength) text = text[.._maxLength].TrimEnd();
         if (text.Length == 0) return;
 
-        WriteInboxCommand(_command + " " + text, "Comando recibido y enviado a HKB: " + text);
+        WriteInboxCommand(_command + " " + text,
+            "Comando de chat recibido y enviado a HKB: " + text);
+    }
+
+    private static string CleanMessageText(string value)
+    {
+        value = Regex.Replace(value ?? "", @"[\r\n\t]+", " ");
+        value = Regex.Replace(value, @"\s{2,}", " ").Trim();
+        return new string(value.Where(ch => !char.IsControl(ch)).ToArray()).Trim();
     }
 
     private static void WriteInboxCommand(string command, string logMessage)
