@@ -1,0 +1,40 @@
+GTA CONTROL + BOT HKB - VERSION SIN PYTHON
+
+IMPORTANTE
+- La PC donde ejecutes GTAControlBot.exe NO necesita Python ni .NET instalado.
+- Este ZIP contiene el codigo C# y el flujo de GitHub que construye el EXE en la nube. No incluye un EXE precompilado porque este entorno no compila binarios Windows.
+- El archivo a ejecutar en la PC final es GTAControlBot.exe, NO Program.cs.
+
+GENERAR GTAControlBot.exe SIN INSTALAR PYTHON EN TU PC
+1. Crea un repositorio PRIVADO en GitHub.
+2. Sube el contenido de esta carpeta (BOT2_DISCORD.ahk, GTAControlBot.csproj, Program.cs y .github). No subas tokens ni DiscordBot.ini.
+3. En GitHub abre Actions -> Build GTAControlBot Windows EXE -> Run workflow.
+4. Al terminar, descarga el artefacto GTAControlBot-Windows-x64.
+5. Extrae GTAControlBot.exe y colocalo en la misma carpeta que BOT2_DISCORD.ahk.
+
+CONFIGURAR HKB
+1. Haz doble clic en BOT2_DISCORD.ahk. El propio script solicita permisos de administrador mediante el aviso de Windows (UAC); acepta para continuar. Debes tener AutoHotkey v1.1 instalado.
+2. Pulsa ALT+E. Ahora hay tres pestanas: GENERAL, COMIDA Y BEBIDA y DISCORD BOT.
+3. En DISCORD BOT pega el token, ID del canal, comando (!hablar) y longitud maxima. Marca Activar el bot.
+4. Pulsa GUARDAR CONFIGURACION. HKB guarda los datos e inicia GTAControlBot.exe automáticamente. Si Discord ya estaba activado y guardado, también intentará iniciarlo cada vez que abras HKB.
+5. Los botones INICIAR BOT / DETENER BOT / ABRIR REGISTRO permiten controlar y diagnosticar el proceso. Normalmente solo necesitas abrir BOT2_DISCORD.ahk: no abras Program.cs ni el proyecto C#.
+6. DiscordBot.log indica si el bot llego a conectarse y muestra errores. El estado de la interfaz indica proceso iniciado, no confirma por si solo READY; confirma la conexion leyendo el registro. GTAControlBot.exe debe estar en la misma carpeta que el AHK.
+
+DISCORD DEVELOPER PORTAL
+- En la aplicacion GTA Control -> Bot, activa MESSAGE CONTENT INTENT.
+- El bot debe estar invitado al servidor y tener View Channel y Read Message History en el canal configurado.
+- Usa el token del BOT, nunca el Client Secret. Si el token se filtro, regeneralo.
+
+PRUEBA
+En el canal configurado escribe: !hablar hola chicos
+Con GTA abierto y el HKB ejecutandose, debe activarse GTA y escribir el texto en el chat.
+
+SEGURIDAD Y NOTAS
+- El token se guarda localmente en AutoRespuesta.ini y DiscordBot.ini en texto plano. No compartas esos archivos.
+- No ejecutes dos instancias del mismo bot con el mismo token.
+- El HKB original y su sintaxis AutoHotkey v1.1 se conservan.
+- Si Windows SmartScreen muestra una advertencia para un EXE propio, verifica que lo compilaste desde tu repositorio privado antes de permitirlo.
+
+PERMISOS DE ADMINISTRADOR
+- #RequireAdmin hace que Windows muestre UAC cada vez que inicies el AHK. Esto puede ayudar si GTA SA/SA-MP se ejecuta elevado o si Windows bloquea la automatizacion entre procesos con distintos niveles de permisos. No mejora los FPS ni es requisito para conectarse a Discord.
+- Al abrir el AHK elevado, el GTAControlBot.exe que este inicia tambien hereda esos permisos. La conexion a Discord se realiza por internet; el permiso de administrador no la activa por si solo. La activa el AHK al iniciar el EXE cuando la casilla Activar el bot esta guardada.

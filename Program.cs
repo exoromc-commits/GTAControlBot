@@ -1,0 +1,120 @@
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+internal static class Program
+{
+    private static string _token = "", _channelId = "", _command = "!hablar", _inbox = "", _log = "";
+    private static int _maxLength = 120;
+    private static long? _sequence;
+    private static readonly CancellationTokenSource Stop = new();
+
+    private static async Task<int> Main(string[] args)
+    {
+        try
+        {
+            var opts = ParseArgs(args);
+            var config = ReadIni(opts["config"]);
+            _token = Get(config, "Token");
+            _channelId = Get(config, "ChannelID");
+            _command = Get(config, "Command", "!hablar");
+            int.TryParse(Get(config, "MaxLength", "120"), out _maxLength);
+            _maxLength = Math.Clamp(_maxLength <= 0 ? 120 : _maxLength, 1, 500);
+            _inbox = Path.GetFullPath(opts["inbox"]);
+            _log = Path.GetFullPath(opts["log"]);
+            Directory.CreateDirectory(Path.GetDirectoryName(_inbox)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(_log)!);
+            if (string.IsNullOrWhiteSpace(_token) || !ulong.TryParse(_channelId, out _))
+                throw new InvalidOperationException("Falta el token o la ID del canal no es valida.");
+            Log("GTA Control iniciado. Conectando con Discord Gateway...");
+            await RunReconnectLoop();
+            return 0;
+        }
+        catch (Exception ex) { Log("ERROR: " + ex); return 1; }
+    }
+
+    private static Dictionary<string,string> ParseArgs(string[] a)
+    {
+        var d = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        for (int i=0;i<a.Length-1;i++) if (a[i].StartsWith("--")) d[a[i][2..]]=a[++i];
+        foreach (var k in new[]{"config","inbox","log"}) if(!d.ContainsKey(k)) throw new ArgumentException("Falta argumento --"+k);
+        return d;
+    }
+    private static Dictionary<string,string> ReadIni(string path)
+    {
+        var d=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase); bool inBot=false;
+        foreach(var raw in File.ReadAllLines(path)) { var s=raw.Trim(); if(s.StartsWith("[")&&s.EndsWith("]")){inBot=s.Equals("[Bot]",StringComparison.OrdinalIgnoreCase);continue;} if(!inBot||s.Length==0||s.StartsWith(";")||s.StartsWith("#"))continue; int p=s.IndexOf('='); if(p>0)d[s[..p].Trim()]=s[(p+1)..].Trim(); }
+        return d;
+    }
+    private static string Get(Dictionary<string,string> d,string k,string fallback="")=>d.TryGetValue(k,out var v)?v:fallback;
+    private static async Task RunReconnectLoop()
+    {
+        while(!Stop.IsCancellationRequested)
+        {
+            try { await ConnectOnce(); }
+            catch(Exception ex){Log("Conexion interrumpida: "+ex.Message);}
+            if(!Stop.IsCancellationRequested){Log("Reintentando conexion en 5 segundos...");await Task.Delay(5000);}
+        }
+    }
+    private static async Task ConnectOnce()
+    {
+        using var ws=new ClientWebSocket(); ws.Options.KeepAliveInterval=TimeSpan.FromSeconds(20);
+        await ws.ConnectAsync(new Uri("wss://gateway.discord.gg/?v=10&encoding=json"),Stop.Token);
+        Log("Socket conectado; esperando HELLO...");
+        using var heartbeatCts=new CancellationTokenSource(); Task? heartbeat=null;
+        var buffer=new byte[64*1024];
+        while(ws.State==WebSocketState.Open&&!Stop.IsCancellationRequested)
+        {
+            using var ms=new MemoryStream(); WebSocketReceiveResult result;
+            do { result=await ws.ReceiveAsync(new ArraySegment<byte>(buffer),Stop.Token); if(result.MessageType==WebSocketMessageType.Close) return; ms.Write(buffer,0,result.Count); } while(!result.EndOfMessage);
+            using var doc=JsonDocument.Parse(ms.ToArray()); var root=doc.RootElement;
+            int op=root.GetProperty("op").GetInt32();
+            if(root.TryGetProperty("s",out var seq)&&seq.ValueKind==JsonValueKind.Number)_sequence=seq.GetInt64();
+            if(op==10)
+            {
+                int interval=root.GetProperty("d").GetProperty("heartbeat_interval").GetInt32();
+                await SendIdentify(ws);
+                heartbeat=Heartbeat(ws,interval,heartbeatCts.Token);
+            }
+            else if(op==1) await SendHeartbeat(ws);
+            else if(op==7 || op==9) { Log("Discord solicito reconexion/invalid session."); return; }
+            else if(op==0)
+            {
+                string evt=root.GetProperty("t").GetString()??"";
+                if(evt=="READY") Log("CONECTADO como GTA Control. Escuchando canal "+_channelId);
+                if(evt=="MESSAGE_CREATE") ProcessMessage(root.GetProperty("d"));
+            }
+        }
+        heartbeatCts.Cancel(); if(heartbeat!=null) try{await heartbeat;}catch{}
+    }
+    private static async Task SendIdentify(ClientWebSocket ws)
+    {
+        // GUILDS (1) + GUILD_MESSAGES (512) + MESSAGE_CONTENT (32768)
+        var payload=JsonSerializer.Serialize(new { op=2, d=new { token=_token, intents=33281, properties=new { os="windows", browser="GTAControl", device="GTAControl" } } });
+        await Send(ws,payload); Log("IDENTIFY enviado; esperando READY.");
+    }
+    private static async Task Heartbeat(ClientWebSocket ws,int interval,CancellationToken ct)
+    {
+        while(!ct.IsCancellationRequested&&ws.State==WebSocketState.Open){await Task.Delay(interval,ct);if(!ct.IsCancellationRequested)await SendHeartbeat(ws);}
+    }
+    private static Task SendHeartbeat(ClientWebSocket ws)=>Send(ws,JsonSerializer.Serialize(new{op=1,d=_sequence}));
+    private static Task Send(ClientWebSocket ws,string s)=>ws.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(s)),WebSocketMessageType.Text,true,Stop.Token);
+    private static void ProcessMessage(JsonElement d)
+    {
+        string channel=d.TryGetProperty("channel_id",out var ch)?ch.GetString()??"":"";
+        if(channel!=_channelId)return;
+        if(d.TryGetProperty("author",out var author)&&author.TryGetProperty("bot",out var bot)&&bot.ValueKind==JsonValueKind.True)return;
+        string content=d.TryGetProperty("content",out var c)?c.GetString()??"":"";
+        var m=Regex.Match(content,"^"+Regex.Escape(_command)+@"\s+(.+)$",RegexOptions.IgnoreCase|RegexOptions.Singleline);
+        if(!m.Success)return;
+        string text=Regex.Replace(m.Groups[1].Value,@"[\r\n\t]+"," "); text=Regex.Replace(text,@"\s{2,}"," ").Trim();
+        text=new string(text.Where(ch=>!char.IsControl(ch)).ToArray()); if(text.Length>_maxLength)text=text[.._maxLength].Trim(); if(text.Length==0)return;
+        try { File.AppendAllText(_inbox,_command+" "+text+Environment.NewLine,new UTF8Encoding(false)); Log("Comando recibido y enviado a HKB: "+text); }
+        catch(Exception ex){Log("No se pudo escribir la cola: "+ex.Message);}
+    }
+    private static void Log(string message)
+    {
+        try{File.AppendAllText(_log,$"{DateTime.Now:yyyy-MM-dd HH:mm:ss} | {message}{Environment.NewLine}",Encoding.UTF8);}catch{}
+    }
+}
