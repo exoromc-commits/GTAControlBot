@@ -57,6 +57,7 @@ internal static class Program
             var folder = Path.GetDirectoryName(Path.GetFullPath(opts["config"]))!;
             _auditPath = Path.Combine(folder,"chatlogbot.txt");
             _statePath = Path.Combine(folder,"discord_console_" + _chatChannel + ".txt");
+            Log($"CHAT: activo={_chatLive}, canal={_chatChannel}, limpieza={_delete}");
             if (_chatLive) _ = ConsoleLoop();
             _ = ProcessOutgoingMessagesLoop();
             _ = ProcessUploadsLoop();
@@ -171,7 +172,7 @@ internal static class Program
                 {
                     string evt = root.GetProperty("t").GetString() ?? "";
                     if (evt == "READY") Log("CONECTADO como GTA Control. Escuchando canal " + _channelId);
-                    if (evt == "MESSAGE_CREATE") await HandleMessage(root.GetProperty("d"));
+                    if (evt == "MESSAGE_CREATE") HandleMessage(root.GetProperty("d"));
                 }
             }
         }
@@ -319,7 +320,7 @@ internal static class Program
         File.Move(temp, queuePath, true);
     }
 
-    private static async Task HandleMessage(JsonElement d)
+    private static void HandleMessage(JsonElement d)
     {
         string channel = d.GetProperty("channel_id").GetString() ?? "";
         bool console = _chatLive && channel == _chatChannel;
@@ -328,7 +329,7 @@ internal static class Program
         string raw = d.TryGetProperty("content", out var content) ? content.GetString() ?? "" : "";
         bool command = raw.TrimStart().StartsWith("!") || Regex.IsMatch(raw.TrimStart(), "^(?:" + Regex.Escape(_command) + "|" + Regex.Escape(_codCommand) + @")(?:\s|$)", RegexOptions.IgnoreCase);
         bool saved = false;
-        if (_audit && (command ? _auditCommands : _auditNormal))
+        if ((console && _delete) || (_audit && (command ? _auditCommands : _auditNormal)))
         {
             try
             {
@@ -341,11 +342,40 @@ internal static class Program
             catch (Exception ex) { Log("Error de registro: " + ex.Message); }
         }
         ProcessMessage(d);
-        if (console && _delete && saved)
+        if (console && _delete)
         {
-            try { await ConsoleRequest(HttpMethod.Delete, $"channels/{channel}/messages/{d.GetProperty("id").GetString()}"); }
-            catch (Exception ex) { Log("No se pudo limpiar mensaje: " + ex.Message); }
+            string messageId = d.GetProperty("id").GetString() ?? "";
+            if (saved && ulong.TryParse(messageId, out _))
+                _ = DeleteUserMessageAfterDelay(channel, messageId);
+            else
+                Log("Limpieza omitida: no se pudo guardar el registro o ID invalido.");
         }
+    }
+
+    private static async Task DeleteUserMessageAfterDelay(string channel, string messageId)
+    {
+        try
+        {
+            await Task.Delay(1000, Stop.Token);
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                var result = await ConsoleRequest(HttpMethod.Delete, $"channels/{channel}/messages/{messageId}");
+                if (result.Status is >= 200 and < 300 || result.Status == 404)
+                {
+                    Log($"Mensaje de usuario eliminado o ya ausente: {messageId}");
+                    return;
+                }
+                if (result.Status != 429 && result.Status < 500)
+                {
+                    Log($"No se pudo eliminar mensaje {messageId}: HTTP {result.Status}");
+                    return;
+                }
+                if (result.Status != 429) await Task.Delay(2000, Stop.Token);
+            }
+            Log($"No se pudo eliminar mensaje {messageId}: reintentos agotados.");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Log("Error al eliminar mensaje " + messageId + ": " + ex.Message); }
     }
 
     private static async Task<(int Status, string Body)> ConsoleRequest(HttpMethod method, string path, object? payload = null)
