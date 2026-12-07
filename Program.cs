@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 internal static class Program
 {
-    private static string _token = "", _channelId = "", _command = "!hablar", _codCommand = "!cod", _inbox = "", _log = "", _messages = "";
+    private static string _token = "", _channelId = "", _command = "!hablar", _codCommand = "!cod", _inbox = "", _log = "", _messages = "", _uploads = "";
     private static int _maxLength = 120, _codMaxLength = 120;
     private static long? _sequence;
     private static readonly CancellationTokenSource Stop = new();
@@ -31,9 +31,11 @@ internal static class Program
             _inbox = Path.GetFullPath(opts["inbox"]);
             _log = Path.GetFullPath(opts["log"]);
             _messages = Path.GetFullPath(opts["messages"]);
+            _uploads = Path.GetFullPath(opts["uploads"]);
             Directory.CreateDirectory(Path.GetDirectoryName(_inbox)!);
             Directory.CreateDirectory(Path.GetDirectoryName(_log)!);
             Directory.CreateDirectory(Path.GetDirectoryName(_messages)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(_uploads)!);
 
             if (string.IsNullOrWhiteSpace(_token) || !ulong.TryParse(_channelId, out _))
                 throw new InvalidOperationException("Falta el token o la ID del canal no es valida.");
@@ -41,6 +43,7 @@ internal static class Program
             Http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bot", _token);
             Log("GTA Control iniciado. Conectando con Discord Gateway...");
             _ = ProcessOutgoingMessagesLoop();
+            _ = ProcessUploadsLoop();
             await RunReconnectLoop();
             return 0;
         }
@@ -57,7 +60,7 @@ internal static class Program
         for (int i = 0; i < a.Length - 1; i++)
             if (a[i].StartsWith("--")) d[a[i][2..]] = a[++i];
 
-        foreach (var k in new[] { "config", "inbox", "log", "messages" })
+        foreach (var k in new[] { "config", "inbox", "log", "messages", "uploads" })
             if (!d.ContainsKey(k)) throw new ArgumentException("Falta argumento --" + k);
         return d;
     }
@@ -237,6 +240,67 @@ internal static class Program
             catch (Exception ex) { Log("Error en cola de mensajes: " + ex.Message); }
             await Task.Delay(500, Stop.Token);
         }
+    }
+
+    // Sube el PNG recortado a Discord y SOLO lo borra cuando la API confirma el envio.
+    private static async Task ProcessUploadsLoop()
+    {
+        while (!Stop.IsCancellationRequested)
+        {
+            try
+            {
+                if (File.Exists(_uploads))
+                {
+                    string[] lines = await File.ReadAllLinesAsync(_uploads, Stop.Token);
+                    int firstIndex = Array.FindIndex(lines, x => !string.IsNullOrWhiteSpace(x));
+                    if (firstIndex >= 0)
+                    {
+                        string filePath = lines[firstIndex].Trim().Trim('"');
+                        if (!File.Exists(filePath))
+                        {
+                            // Si el archivo ya no existe, quitar la entrada obsoleta de la cola.
+                            await RewriteQueueWithoutFirst(_uploads, lines, firstIndex);
+                            Log("Archivo de captura inexistente; se retiro de la cola: " + filePath);
+                        }
+                        else
+                        {
+                            using var form = new MultipartFormDataContent();
+                            using var fileStream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                            using var fileContent = new StreamContent(fileStream);
+                            fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+                            form.Add(fileContent, "files[0]", Path.GetFileName(filePath));
+                            form.Add(new StringContent(JsonSerializer.Serialize(new { content = "", attachments = new[] { new { id = 0, filename = Path.GetFileName(filePath) } } })), "payload_json");
+                            using var response = await Http.PostAsync($"https://discord.com/api/v10/channels/{_channelId}/messages", form, Stop.Token);
+                            if (response.IsSuccessStatusCode)
+                            {
+                                // Cerrar primero el stream para permitir borrar el archivo en Windows.
+                                fileStream.Dispose();
+                                File.Delete(filePath);
+                                await RewriteQueueWithoutFirst(_uploads, lines, firstIndex);
+                                Log("Captura enviada correctamente a Discord y archivo temporal eliminado: " + filePath);
+                            }
+                            else
+                            {
+                                string details = await response.Content.ReadAsStringAsync(Stop.Token);
+                                Log($"No se pudo subir captura ({(int)response.StatusCode}): {details}. Se conservara el archivo para reintentar.");
+                                await Task.Delay(5000, Stop.Token);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { Log("Error en cola de capturas: " + ex.Message); }
+            await Task.Delay(500, Stop.Token);
+        }
+    }
+
+    private static async Task RewriteQueueWithoutFirst(string queuePath, string[] lines, int firstIndex)
+    {
+        var remaining = lines.Where((_, i) => i != firstIndex).ToArray();
+        string temp = queuePath + ".tmp";
+        await File.WriteAllLinesAsync(temp, remaining, new UTF8Encoding(false), Stop.Token);
+        File.Move(temp, queuePath, true);
     }
 
     private static void ProcessMessage(JsonElement d)
