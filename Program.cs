@@ -7,6 +7,9 @@ internal static class Program
 {
     private static string _token = "", _channelId = "", _command = "!hablar", _codCommand = "!cod", _inbox = "", _log = "", _messages = "", _uploads = "";
     private static int _maxLength = 120, _codMaxLength = 120;
+    private static string _chatChannel = "", _chatPath = "", _auditPath = "", _statePath = "";
+    private static bool _chatLive, _strip, _hours, _pin, _history, _delete, _chatCommands, _audit, _auditCommands, _auditNormal, _auditId;
+    private static int _chatInterval, _chatLines;
     private static long? _sequence;
     private static readonly CancellationTokenSource Stop = new();
     private static readonly HttpClient Http = new();
@@ -42,6 +45,19 @@ internal static class Program
 
             Http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bot", _token);
             Log("GTA Control iniciado. Conectando con Discord Gateway...");
+            bool Flag(string k, string fallback = "1") => Get(config, k, fallback) == "1";
+            int Number(string k, int fallback, int min, int max) => int.TryParse(Get(config,k), out int n) ? Math.Clamp(n,min,max) : fallback;
+            _chatChannel = Get(config,"ChatChannel");
+            _chatPath = Get(config,"ChatPath");
+            _chatLive = Flag("ChatLive","0") && ulong.TryParse(_chatChannel,out _) && _chatChannel != _channelId && _chatPath.Length > 0;
+            _strip = Flag("ChatStrip"); _hours = Flag("ChatHours"); _pin = Flag("ChatPin"); _history = Flag("ChatHistory");
+            _delete = Flag("ChatDelete","0"); _chatCommands = Flag("ChatCommands"); _audit = Flag("ChatAudit");
+            _auditCommands = Flag("ChatAuditCommands"); _auditNormal = Flag("ChatAuditNormal"); _auditId = Flag("ChatAuditId");
+            _chatInterval = Number("ChatInterval",3,2,60); _chatLines = Number("ChatLines",25,1,100);
+            var folder = Path.GetDirectoryName(Path.GetFullPath(opts["config"]))!;
+            _auditPath = Path.Combine(folder,"chatlogbot.txt");
+            _statePath = Path.Combine(folder,"discord_console_" + _chatChannel + ".txt");
+            if (_chatLive) _ = ConsoleLoop();
             _ = ProcessOutgoingMessagesLoop();
             _ = ProcessUploadsLoop();
             await RunReconnectLoop();
@@ -155,7 +171,7 @@ internal static class Program
                 {
                     string evt = root.GetProperty("t").GetString() ?? "";
                     if (evt == "READY") Log("CONECTADO como GTA Control. Escuchando canal " + _channelId);
-                    if (evt == "MESSAGE_CREATE") ProcessMessage(root.GetProperty("d"));
+                    if (evt == "MESSAGE_CREATE") await HandleMessage(root.GetProperty("d"));
                 }
             }
         }
@@ -303,10 +319,146 @@ internal static class Program
         File.Move(temp, queuePath, true);
     }
 
+    private static async Task HandleMessage(JsonElement d)
+    {
+        string channel = d.GetProperty("channel_id").GetString() ?? "";
+        bool console = _chatLive && channel == _chatChannel;
+        if (!console && channel != _channelId) return;
+        if (!d.TryGetProperty("author", out var author) || (author.TryGetProperty("bot", out var b) && b.ValueKind == JsonValueKind.True)) return;
+        string raw = d.TryGetProperty("content", out var content) ? content.GetString() ?? "" : "";
+        bool command = raw.TrimStart().StartsWith("!") || Regex.IsMatch(raw.TrimStart(), "^(?:" + Regex.Escape(_command) + "|" + Regex.Escape(_codCommand) + @")(?:\s|$)", RegexOptions.IgnoreCase);
+        bool saved = false;
+        if (_audit && (command ? _auditCommands : _auditNormal))
+        {
+            try
+            {
+                string name = author.GetProperty("username").GetString() ?? "?";
+                if (_auditId) name += " (ID: " + author.GetProperty("id").GetString() + ")";
+                string safe = raw.Replace("\r", "\\r").Replace("\n", "\\n");
+                File.AppendAllText(_auditPath, $"[{DateTime.Now:dd/MM/yyyy HH:mm:ss}] {name} {(command ? "usó" : "escribió")}: {safe}{Environment.NewLine}", new UTF8Encoding(false));
+                saved = true;
+            }
+            catch (Exception ex) { Log("Error de registro: " + ex.Message); }
+        }
+        ProcessMessage(d);
+        if (console && _delete && saved)
+        {
+            try { await ConsoleRequest(HttpMethod.Delete, $"channels/{channel}/messages/{d.GetProperty("id").GetString()}"); }
+            catch (Exception ex) { Log("No se pudo limpiar mensaje: " + ex.Message); }
+        }
+    }
+
+    private static async Task<(int Status, string Body)> ConsoleRequest(HttpMethod method, string path, object? payload = null)
+    {
+        using var request = new HttpRequestMessage(method, "https://discord.com/api/v10/" + path);
+        if (payload != null) request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var response = await Http.SendAsync(request, Stop.Token);
+        string body = await response.Content.ReadAsStringAsync(Stop.Token);
+        int status = (int)response.StatusCode;
+        if (status == 429)
+        {
+            using var json = JsonDocument.Parse(body);
+            double seconds = json.RootElement.TryGetProperty("retry_after", out var retry) ? retry.GetDouble() : 5;
+            await Task.Delay(TimeSpan.FromSeconds(Math.Max(1, seconds)), Stop.Token);
+        }
+        if (!response.IsSuccessStatusCode && status != 404) Log($"Consola Discord HTTP {status}: {body}");
+        return (status, body);
+    }
+
+    private static async Task ConsoleLoop()
+    {
+        string id = "", last = "";
+        bool first = true, pinned = false;
+        DateTime nextCheck = DateTime.MinValue;
+        long offset = 0;
+        DateTime creation = DateTime.MinValue;
+        var lines = new Queue<string>();
+        var pending = new StringBuilder();
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var encoding = Encoding.GetEncoding(1252);
+        try { if (File.Exists(_statePath)) id = File.ReadAllText(_statePath).Trim(); } catch { }
+        if (!ulong.TryParse(id, out _)) id = "";
+        string route = $"channels/{_chatChannel}/messages";
+        while (!Stop.IsCancellationRequested)
+        {
+            try
+            {
+                if (File.Exists(_chatPath))
+                {
+                    using var file = new FileStream(_chatPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    var created = File.GetCreationTimeUtc(_chatPath);
+                    if (first || file.Length < offset || created != creation)
+                    {
+                        lines.Clear(); pending.Clear();
+                        offset = first && !_history ? file.Length : Math.Max(0, file.Length - 262144);
+                        if (offset > 0 && !(first && !_history))
+                        {
+                            file.Position = offset;
+                            int b; while ((b = file.ReadByte()) != -1 && b != 10) { }
+                            offset = file.Position;
+                        }
+                        creation = created; first = false;
+                    }
+                    file.Position = offset;
+                    byte[] buffer = new byte[16384]; int count;
+                    while ((count = file.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        foreach (char ch in encoding.GetString(buffer, 0, count))
+                        {
+                            if (ch == '\n')
+                            {
+                                string line = pending.ToString().TrimEnd('\r'); pending.Clear();
+                                if (_strip) line = Regex.Replace(line, @"\{[0-9a-fA-F]{6,8}\}", "");
+                                if (!_hours) line = Regex.Replace(line, @"^\[\d{2}:\d{2}:\d{2}\]\s*", "");
+                                if (line.Length > 0) { lines.Enqueue(line.Replace("```", "`\u200b``")); while (lines.Count > _chatLines) lines.Dequeue(); }
+                            }
+                            else if (pending.Length < 16000) pending.Append(ch);
+                        }
+                    }
+                    offset = file.Position;
+                }
+                string text = string.Join("\n", lines);
+                if (text.Length > 1900) { text = text[^1900..]; int cut = text.IndexOf('\n'); if (cut >= 0) text = text[(cut+1)..]; }
+                string display = "**CONSOLA EN VIVO — SA-MP**\n```text\n" + (text.Length == 0 ? "Esperando mensajes..." : text) + "\n```";
+                var payload = new { content = display, allowed_mentions = new { parse = Array.Empty<string>() } };
+                if (id.Length == 0)
+                {
+                    var result = await ConsoleRequest(HttpMethod.Post, route, payload);
+                    if (result.Status is >= 200 and < 300)
+                    {
+                        using var json = JsonDocument.Parse(result.Body);
+                        id = json.RootElement.GetProperty("id").GetString()!;
+                        File.WriteAllText(_statePath, id); last = display; pinned = false;
+                    }
+                }
+                else if (display != last)
+                {
+                    var result = await ConsoleRequest(HttpMethod.Patch, route + "/" + id, payload);
+                    if (result.Status is >= 200 and < 300) last = display;
+                    else if (result.Status == 404) { id = ""; pinned = false; }
+                }
+                else if (DateTime.UtcNow >= nextCheck)
+                {
+                    nextCheck = DateTime.UtcNow.AddSeconds(30);
+                    // Verify existence even when chat is idle.
+                    var result = await ConsoleRequest(HttpMethod.Get, route + "/" + id);
+                    if (result.Status == 404) { id = ""; pinned = false; }
+                }
+                if (_pin && !pinned && id.Length > 0)
+                {
+                    var result = await ConsoleRequest(HttpMethod.Put, $"channels/{_chatChannel}/pins/{id}");
+                    pinned = result.Status is >= 200 and < 300;
+                }
+            }
+            catch (Exception ex) { Log("Error consola: " + ex.Message); }
+            await Task.Delay(TimeSpan.FromSeconds(_chatInterval), Stop.Token);
+        }
+    }
+
     private static void ProcessMessage(JsonElement d)
     {
         string channel = d.TryGetProperty("channel_id", out var ch) ? ch.GetString() ?? "" : "";
-        if (channel != _channelId) return;
+        if (channel != _channelId && !(_chatLive && _chatCommands && channel == _chatChannel)) return;
 
         if (d.TryGetProperty("author", out var author) &&
             author.TryGetProperty("bot", out var bot) && bot.ValueKind == JsonValueKind.True)
