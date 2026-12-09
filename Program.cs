@@ -6,6 +6,8 @@ using System.Text.RegularExpressions;
 internal static class Program
 {
     private static string _token = "", _channelId = "", _command = "!hablar", _codCommand = "!cod", _inbox = "", _log = "", _messages = "", _uploads = "";
+    private static bool _loginEnabled;
+    private static string _loginOwner = "";
     private static int _maxLength = 120, _codMaxLength = 120;
     private static string _chatChannel = "", _chatPath = "", _auditPath = "", _statePath = "";
     private static bool _chatLive, _strip, _hours, _pin, _history, _delete, _chatCommands, _audit, _auditCommands, _auditNormal, _auditId;
@@ -21,6 +23,8 @@ internal static class Program
             var opts = ParseArgs(args);
             var config = ReadIni(opts["config"]);
             _token = Get(config, "Token");
+            _loginEnabled = Get(config, "LoginEnabled") == "1";
+            _loginOwner = Get(config, "LoginOwner");
             _channelId = Get(config, "ChannelID");
             _command = NormalizeCommand(Get(config, "Command", "!hablar"), "!hablar");
             _codCommand = NormalizeCommand(Get(config, "CodCommand", "!cod"), "!cod");
@@ -497,6 +501,12 @@ internal static class Program
         string content = d.TryGetProperty("content", out var c) ? c.GetString() ?? "" : "";
         content = content.Trim();
         if (content.Length == 0) return;
+        if (content.Equals("!entrar", StringComparison.OrdinalIgnoreCase) || content.Equals("!cerrar", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_loginEnabled && ulong.TryParse(_loginOwner, out _) && author.ValueKind == JsonValueKind.Object && author.TryGetProperty("id", out var userId) && userId.GetString() == _loginOwner)
+                WriteInboxCommand(content.ToLowerInvariant(), "Orden de conexión autorizada.");
+            return;
+        }
 
         var directMatch = Regex.Match(content,
             "^" + Regex.Escape(_codCommand) + @"\s+(.+)$",
